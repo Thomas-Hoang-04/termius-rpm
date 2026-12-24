@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# termius-rpm: Termius for Fedora as one self-updating RPM.
+#
+# Termius ships a .deb and switches its in-app updater off on Linux. This script
+# downloads the .deb from termius.com, checks it against Termius's signed apt
+# repository and builds an RPM holding the unmodified app, this script and a
+# daily systemd timer. The timer runs the script, which builds and installs the
+# next RPM, again with itself inside.
+#
+#   termius-rpm install [--deb FILE]      first-time setup: build the RPM and install it
+#   termius-rpm build [--deb FILE] [DIR]  only build the RPM into DIR (default ./dist)
+#   termius-rpm check                     installed vs latest (exit 100 = update available)
+#   termius-rpm update [--wait]           update now (--wait: as soon as Termius is closed)
+#   termius-rpm auto-update on|off        turn the daily timer on or off
+#   termius-rpm status                    versions, timer and the log of the last run
+#   termius-rpm version                   this script's own version
+#
+# --deb uses a Termius.deb you already have, if it is the current release.
+# To remove everything: sudo dnf remove termius
+set -euo pipefail
+shopt -s inherit_errexit
+
+# Bump on every release; the release workflow checks it matches the tag (vX.Y.Z).
+# It is also the RPM's release number (termius-10.4.1-1.0.0), so that a newer
+# script counts as an update even when Termius's own version stays the same.
+VERSION=1.0.0
+
+SITE_DEB=https://termius.com/download/linux/Termius.deb # "Download .DEB" on termius.com/download/linux
+REPO=https://deb.termius.com # says which version is current and what its checksum is
+LIST=main/binary-amd64/Packages
+PKG=termius
+APP_DIR=/opt/Termius
+CACHE=/var/cache/termius-rpm
+LOCK=/run/termius-rpm.lock
+UNIT=termius-update
+WAIT_FOR_QUIT_HOURS=24 # timer / --wait: how long to wait for Termius to be closed
+NET_WAIT_MIN=30        # timer: how long to wait for the network after boot
+SELF=$(realpath "${BASH_SOURCE[0]}")
+TEMPORARY=75 # exit code for "could not download", as opposed to "must not be used"
+MODE="" WORK=""
+CURL=(curl --proto '=https' --proto-redir '=https' --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 2 -fsSL)
+
+# Termius's two signing keys (until 2029 and 2032), copied from the .deb.
+trusted_keys() {
+  base64 -d <<'KEY'
+mQINBGQOdZsBEACqzZvaFLlVFscoez3GLn4kcBM+7w40Qw+TG/kjgR0AutjMd9BWHS9aRO69mLzj
+H272VeuIVHt0cuZ+KMLaRq3A10Fqse10Pz8sewgHKVIhoDHDlmKlF0tiejUxx/ZG70HHyayl2zGZ
+h6PHQGg5peUUh5NIpFIsV4cWAGBI8tUJiDibuAQZzVJKhNngVIzJmyZgcSh9bkNoKHmw3RMW9M0O
+S/7XKRqI2QX7MckWkMtbDWHW+6vh8sxw9Soxqux7GTGA2RiZX+MypNDO0JpDBccPKRY2TvXOb6nk
+GxJkMvUKzDQmvYLbg1+Z2+vuZR9Dg9KhBw6gnWUqh2hF2tJrI+v/wXaFr3rPYeyO4QXZeOJvaIEJ
+dCZaUMp6cf29GY+MVy5ioxep9ANZsnvgDfDZzo2QEMbH1U7M4HEiA/0/Cy5+I3QihnScqqjnWgxA
+jyubb7t+pCGKwktjqzRHBk4kZmCi8haMuuoaTeZvP/kz7POonnfh2QMw6K1MmDfdSvZEKOisM4Lx
+KSOkaKHUrzeWd33rrfcCn6gubHEcFgzuRBm8tGLCYNzSkdnduXlmmPLswc/VOaPRkU6+H5H0ntJ6
+P3M5/rpEXPInse06z0RJjteTncLwCDAJLMbRuzBhVPfZu0Eqxgx9BmoH/c4ysrlgzss9o4m/ujoo
+5L5Lf6GDTNhuPQARAQABtFNEZWJpYW4gcGFja2FnZXIgKEEga2V5IGZvciBzaWduaW5nIFRlcm1p
+dXMgcmVsZWFzZXMgZm9yIERlYmlhbikgPGFkbWluQHRlcm1pdXMuY29tPokCVAQTAQoAPgIbAwUL
+CQgHAgYVCgkICwIEFgIDAQIeAQIXgBYhBDBZRPDZ6tTgLLw33Q+ZrXKladMZBQJkDnrGBQkLRzor
+AAoJEA+ZrXKladMZ7KIP/RM9Tzi030f1mmlKf5XhwpaHPp9ZBs8DRyB67JMZsPMI9VuiYxVRrxEe
+0/i3nAlV8jINMTnwFt2lhl6EEkZocnjAv+0/d2/oJfhT6K6BajviHS7zpvIK6ZLZUDB8bThBWgQx
+g2L7sJZ2rvn7qu2skPAyHjjpZpLJy3M7OVbt2L6xavQ1sjcZfpKqykbvjTpoAWUruTNTcTA3ZWzA
+dpqYsfmbWbku9uVXRveJjo2DVd6FGyPoppRwD6K1ZDUnAU67EGbUi9sfafu0U5RMB9AXeDUIpSri
+IxVQMJlLtoJbghvoBNddr+Zt0Pw7udHjbE0LnZBmN6Fdq0rztVJ0Itfy8ixZbDFMG5R9fh3k1Is8
+XqXrseXULiop7zo3nw3vGo9JRoCf8DDuqgGiwvCW32y4luCbdE+iyQ/QeFBC1wVlnjXlip/9x+ac
+iTZrNm006ojOIFfZZSMrEQWv8WXc7UuErqOgKDZ8TYPj4bEqbBg9NV9IPqEi/o/LecMAFoDqIqda
+yHgCJ/CHCTvre4W7hijgFyLz/4s8gJak0XgFcEwDHbiybo71KbqrrKWxPRGEguref8bVXXO87TS7
++env1Cjd7UGequG1nkj5PMB2M57Ep92Q3Pxr/Rc5bf3tH+aCOIs6Bd7jznstho7kq0PqUISqK41Y
+bpAX0ohotnup87Kx94p8
+KEY
+  base64 -d <<'KEY'
+mQINBGmlkvwBEACh/5MAr9mKJ9+ZotxZoZULkxh/hvEMeiJBCeRr0J0B5WwHuYNN3OO3IgO6UbIZ
+X1eSaatEMwigq+AYMRlVTBAgMhxdNGWHWEFLf895qU4n2+GMmG0OS/fUVHK+LWjQ47bjEj+wX849
+qHxOOGqpHQ9nlXj/vlG10cseFIgdexKlCUxLGm7CCEv/XaXt0N0xNNiyBSBlf9W0jhc+QjTxJfPs
+lrM4A0k5rmu1XalCJbjKfS0MLmTrWUu9P/tSaOg/6kXLQB64xoSVP7/nR0SqY1ut0JQQqDox1sJw
+Iju+HxWviGeSSfrjIM7lHme4VcHGCpmRL/2Q8Pd9fIk8qzSehp4KvjlThnwXKmW6bGhQxZV/O0qp
+RCDNH44UrU3jyuXgQb2qh/Cxiff+pcjBte4Zyzq3pEVEvJEJcyieNLRlsspKD3sARuSNpLdxWwDb
+h3kpDNtVfpZOKdINe7fiEFtr2MQQjUgqmdT3IcKmX7/rD5PZfIZS4CNoZg3wED267kFE0LZrmz3I
+Y5hPLmVH7awQ4D+vvI1TVWIysVPDFJ7oho1uVUsOa0cAFCo/WRqEd6HUaJvRLizEbQCjF+Lh6pJY
+6UqEqaRZIBOIXRaTNLDF30162FgxFW5m4700Bz5DowtsED0E0cfTJLfmvxvPCEPug8PkrLQO1MT4t
+3DcLHh6/CfQhwARAQABtFNEZWJpYW4gcGFja2FnZXIgKEEga2V5IGZvciBzaWduaW5nIFRlcm1p
+dXMgcmVsZWFzZXMgZm9yIERlYmlhbikgPGFkbWluQHRlcm1pdXMuY29tPokCVAQTAQgAPgIbAwUL
+CQgHAgYVCgkICwIEFgIDAQIeAQIXgBYhBNcy1oRIeCu3maruVzTwicUJD5l4BQJppZbzBQkLRzj3
+AAoJEDTwicUJD5l455oP/RX/4Q4Es/d+sylWNlcPheI1ki3rHojFD1Cs8+lqqa4UdcLiets9zoJ1
+4gaPQVE9zfeto+f1WnbYB7tDgVki2im/F7YlPaFZa6cQpw0+DESvw2cD3LNL+PsKAtUGtyf7aPKm
+Dw6Xw1BbUVHm/geCAtl0y5z7AwFvtQHDj1SvA3PbSJ9VDU91pjqBTza/2In5uTgfx+dU4o14F2/1
+d0Xy6urWLgdLjcTxwHJppOoANN7M0yNm8slcxhcgjn507sPwP2DS1JpT6d2Zzcx0DFojepLepyIA
+KqV/epzKXXqfZCNCCbOccu4BlFyyyNqlyM7KpJKnzkiQpjloAL52xErWebpIU0TppO0fjhcHgrmu
+OBux71GVKjzZdBffX8rVB/Rf0h7fdoFKBAqhmduuWDSWODVd+PxJd43ENgcmdrlzELcW4G5D2xD3
+eOcA4kYBIET/H2/CloZMH9N9ihJW1VtHXaitQdUIMO3JyB27AapqQiiGlYOwUt6TeWdKDyJoOJ8k
+TR+8pcZnXOVTfCqQ5HOaMThY7dMgl4XiS3CCc7KrnUpmLAVzfGhZR/Q9aAHQlu68nY8dEn2corBY
+PEDHwJPsXZYExHc8loXC7NNO/UqNn1OfISMf+73iTOJVK1mFCTdxT6eoTJCgiD/hPC9epI7xOWdf
+6zj/+Ht5itxoq844B5BK
+KEY
+}
+
+log() { echo "==> $*"; }
+die() { echo "error: $*" >&2; exit 1; }
+
+as_root() {
+  [ "$(id -u)" -eq 0 ] && return
+  [ -t 0 ] || die "needs root (run it with sudo)"
+  exec sudo -- "$SELF" "$@"
+}
+
+# Prints the missing ones of the programs that building needs.
+missing_tools() {
+  local c
+  for c in curl gpgv ar tar xz rpmbuild sha256sum; do command -v "$c" >/dev/null || echo "/usr/bin/$c"; done
+}
+need_tools() {
+  local m; m=$(missing_tools | xargs)
+  [ -z "$m" ] || die "missing programs; install them with: sudo dnf install $m"
+}
+
+# The installed package as "termius version-script version", or "none".
+installed() {
+  local v
+  if v=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$PKG" 2>/dev/null); then echo "${v%.fc*}"; else echo none; fi
+}
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+# (find fails on other users' unreadable /proc entries, so test its output, not its status.)
+app_running() { [ -n "$(find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$APP_DIR/*" -print -quit 2>/dev/null || true)" ]; }
+
+# Desktop notification to everyone logged in (the timer runs as root).
+notify() {
+  local uid name
+  while read -r uid name _; do
+    [ -S "/run/user/$uid/bus" ] || continue
+    runuser -u "$name" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      notify-send -a Termius -i termius-app "$@" 2>/dev/null || true
+  done < <(loginctl list-users --no-legend 2>/dev/null)
+}
+
+fetch() { # URL FILE
+  "${CURL[@]}" -o "$2" "$1" || { echo "error: could not download $1" >&2; return "$TEMPORARY"; }
+}
+
+# Prints "version<TAB>url<TAB>sha256" of the newest release. Trust runs from the
+# built-in keys to the signed InRelease, to the package list, to the .deb.
+latest_release() (
+  dir=$(mktemp -d) || exit 1
+  trap 'rm -rf "${dir:?}"' EXIT
+  fetch "$REPO/dists/squeeze/InRelease" "$dir/InRelease" || exit
+  trusted_keys > "$dir/keys.gpg"
+  # Only gpgv's output is used from here on: it holds nothing but the signed text.
+  gpgv --homedir "$dir" --keyring "$dir/keys.gpg" --output "$dir/Release" "$dir/InRelease" 2> "$dir/log" \
+    || { cat "$dir/log" >&2; die "the repository's signature is not valid"; }
+  fetch "$REPO/dists/squeeze/$LIST" "$dir/Packages" || exit
+  want=$(awk -v f="$LIST" '/^[^ ]/ {on = ($1 == "SHA256:")} on && $3 == f {print $1; exit}' "$dir/Release")
+  [ "$want" = "$(sha256sum < "$dir/Packages" | cut -d' ' -f1)" ] || die "the package list does not match its signed checksum"
+  IFS=$'\t' read -r version file sha < <(awk -v OFS='\t' '
+      function flush() { if (p == "termius-app") print v, f, s; p = v = f = s = "" }
+      /^Package:/ {p = $2} /^Version:/ {v = $2} /^Filename:/ {f = $2} /^SHA256:/ {s = $2}
+      /^$/ {flush()} END {flush()}' "$dir/Packages" | sort -t $'\t' -k1,1V | tail -n1) || true
+  [[ $version =~ ^[0-9]+(\.[0-9]+)+$ && $file =~ ^pool/[A-Za-z0-9._/+-]+\.deb$ && $file != *..* && $sha =~ ^[0-9a-f]{64}$ ]] \
+    || die "the package list has no usable termius-app entry"
+  printf '%s\t%s\t%s\n' "$version" "$REPO/$file" "$sha"
+)
+
+# Turns a verified .deb into an RPM in directory $3 and prints its path.
+build_rpm() { # VERSION DEB DIR
+  local version=$1 deb=$2 dir=$3 root=$3/root f
+  log "unpacking" >&2
+  mkdir -p "$dir/deb" "$root" "$dir/files"
+  (cd "$dir/deb" && ar x "$deb") || die "could not unpack the .deb"
+  tar -xf "$dir"/deb/data.tar.* --no-same-owner -C "$root" || die "could not unpack the .deb"
+  for f in opt/Termius/termius-app opt/Termius/resources/app.asar usr/share/applications/termius-app.desktop \
+    usr/share/icons/hicolor/512x512/apps/termius-app.png; do
+    [ -f "$root/$f" ] || die "Termius changed its package layout ($f is missing); termius-rpm needs to be adapted"
+  done
+  write_service > "$dir/files/$UNIT.service"
+  write_timer > "$dir/files/$UNIT.timer"
+  write_spec > "$dir/termius.spec"
+  log "building the RPM" >&2
+  rpmbuild -bb --quiet --define "_topdir $dir/rpmbuild" --define "_rpmdir $dir" --define "_rpmfilename out.rpm" \
+    --define "appsrc $root" --define "unitsrc $dir/files" --define "updater $SELF" --define "appver $version" \
+    --define "scriptver $VERSION" --define "cldate $(LC_ALL=C date '+%a %b %d %Y')" "$dir/termius.spec" >&2 \
+    || die "rpmbuild failed"
+  echo "$dir/out.rpm"
+}
+
+has_sha256() { [ "$(sha256sum < "$1" | cut -d' ' -f1)" = "$2" ]; } # FILE SHA256
+
+# The website always serves its newest .deb, without a version or a checksum. Around
+# a release it can differ from the repository, whose own copy is then used instead.
+download_deb() { # VERSION REPO_URL SHA256 FILE
+  log "downloading Termius $1 from termius.com" >&2
+  if fetch "$SITE_DEB" "$4" && has_sha256 "$4" "$3"; then return 0; fi
+  log "termius.com did not provide Termius $1; downloading it from the signed repository instead" >&2
+  fetch "$2" "$4"
+}
+
+# Downloads the .deb (or uses $2 if given), checks it and builds from it.
+build_release() { # RELEASE_LINE LOCAL_DEB; uses $WORK
+  local version url sha deb=$2
+  IFS=$'\t' read -r version url sha <<<"$1"
+  if [ -z "$deb" ]; then
+    deb=$WORK/termius.deb
+    download_deb "$version" "$url" "$sha" "$deb" || exit
+  fi
+  has_sha256 "$deb" "$sha" || die "the .deb does not match the signed checksum of Termius $version"
+  log "the .deb matches Termius's signed checksum" >&2
+  build_rpm "$version" "$(realpath "$deb")" "$WORK"
+}
+
+write_service() {
+  cat <<EOF
+[Unit]
+Description=Update Termius
+Documentation=file:///usr/bin/termius-rpm
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/termius-rpm update --auto
+# May wait up to ${WAIT_FOR_QUIT_HOURS}h for Termius to be closed before installing.
+TimeoutStartSec=infinity
+SuccessExitStatus=143
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+EOF
+}
+
+write_timer() {
+  cat <<'EOF'
+[Unit]
+Description=Check for Termius updates daily and after boot
+
+[Timer]
+OnBootSec=2min
+OnCalendar=daily
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+write_spec() {
+  cat <<'SPEC'
+# Generated by termius-rpm. The app is Termius's prebuilt binary: leave it as it is.
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+%global _binary_payload w10T0.zstdio
+
+Name:           termius
+Version:        %{appver}
+Release:        %{scriptver}%{?dist}
+Summary:        Termius SSH client, with its own updater
+License:        LicenseRef-Proprietary
+URL:            https://termius.com
+ExclusiveArch:  x86_64
+AutoReqProv:    no
+# The app
+Requires:       gtk3 nss nspr alsa-lib at-spi2-core cups-libs dbus-libs expat libsecret libnotify mesa-libgbm
+Requires:       libX11 libxcb libXcomposite libXdamage libXext libXfixes libXrandr libXtst libXScrnSaver
+Requires:       libxkbcommon libstdc++ systemd-libs xdg-utils hicolor-icon-theme
+# The updater
+Requires:       /usr/bin/rpmbuild /usr/bin/ar /usr/bin/gpgv /usr/bin/dnf /usr/bin/flock /usr/sbin/runuser
+Requires:       bash coreutils curl findutils gawk rpm sed systemd tar xz
+
+%description
+The Termius desktop SSH client, repackaged on this computer from Termius's own
+Debian package, together with termius-rpm, which keeps it up to date through
+the %{name}-update timer.
+
+%install
+mkdir -p %{buildroot}/opt %{buildroot}/usr/share
+cp -a "%{appsrc}/opt/Termius" %{buildroot}/opt/Termius
+cp -a "%{appsrc}/usr/share/icons" %{buildroot}/usr/share/
+# The app's window calls itself "termius". Desktops look up its icon by that name,
+# so the menu entry needs the same one instead of the .deb's termius-app.
+install -d %{buildroot}/usr/share/applications
+sed 's/^StartupWMClass=.*/StartupWMClass=termius/' "%{appsrc}/usr/share/applications/termius-app.desktop" \
+  > %{buildroot}/usr/share/applications/termius.desktop
+# With package-type=deb, a future in-app updater would try to install a .deb.
+rm -f %{buildroot}/opt/Termius/resources/{package-type,apparmor-profile,termius.apparmor}
+chmod -R u-s,g-s,u+rwX,go+rX,go-w %{buildroot}
+install -d %{buildroot}/usr/bin
+ln -s /opt/Termius/termius-app %{buildroot}/usr/bin/termius
+install -m755 "%{updater}" %{buildroot}/usr/bin/termius-rpm
+install -Dm644 -t %{buildroot}/usr/lib/systemd/system "%{unitsrc}"/*
+install -d %{buildroot}/usr/lib/systemd/system-preset
+echo "enable termius-update.timer" > %{buildroot}/usr/lib/systemd/system-preset/85-termius.preset
+
+# The timer is turned on by the first installation only, so that
+# "auto-update off" survives updates.
+%post
+if [ $1 -eq 1 ]; then
+  systemctl preset termius-update.timer || :
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+    systemctl start termius-update.timer || :
+  fi
+fi
+
+# Never stop the service on updates: it is what runs them.
+%preun
+if [ $1 -eq 0 ]; then
+  systemctl disable --now termius-update.timer || :
+  [ ! -d /run/systemd/system ] || systemctl stop termius-update.service || :
+fi
+
+%postun
+if [ $1 -eq 0 ]; then rm -rf /var/cache/termius-rpm; fi
+
+%files
+%defattr(-,root,root,-)
+/opt/Termius
+/usr/bin/termius
+/usr/bin/termius-rpm
+/usr/lib/systemd/system/termius-update.service
+/usr/lib/systemd/system/termius-update.timer
+/usr/lib/systemd/system-preset/85-termius.preset
+/usr/share/applications/termius.desktop
+/usr/share/icons/hicolor/*/apps/termius-app.png
+
+%changelog
+* %{cldate} termius-rpm <root@localhost> - %{appver}-%{scriptver}
+- Repackage Termius's Linux build
+SPEC
+}
+
+# Removes the work directory; a failed timer run must not go unnoticed for days.
+finish() {
+  local rc=$?
+  [ -z "$WORK" ] || rm -rf "${WORK:?}"
+  if [ "$rc" -ne 0 ] && [ "$MODE" = auto ]; then
+    notify "Termius update failed" "See why with: journalctl -u $UNIT"
+  fi
+}
+on_exit_cleanup() {
+  trap finish EXIT
+  trap 'MODE=stopped; exit 143' INT TERM
+}
+
+parse_build_args() { # sets DEB and OUT
+  DEB="" OUT=./dist
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --deb) [ $# -ge 2 ] || die "--deb needs a file"; DEB=$2; [ -f "$DEB" ] || die "no such file: $DEB"; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) OUT=$1; shift ;;
+    esac
+  done
+}
+
+cmd_build() {
+  parse_build_args "$@"
+  need_tools
+  local line rpm name
+  on_exit_cleanup
+  line=$(latest_release)
+  WORK=$(mktemp -d /var/tmp/termius-rpm.XXXXXX) # not /tmp, which is memory on Fedora
+  rpm=$(build_release "$line" "$DEB")
+  name=$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$rpm")
+  mkdir -p "$OUT"
+  mv "$rpm" "$OUT/$name"
+  BUILT=$(realpath "$OUT/$name")
+  log "built $BUILT"
+}
+
+cmd_install() {
+  local missing
+  parse_build_args "$@"
+  app_running && die "Termius is running; quit it first"
+  missing=$(missing_tools)
+  # shellcheck disable=SC2086 # one argument per missing program
+  [ -z "$missing" ] || sudo dnf install $missing
+  cmd_build "$@" /var/tmp
+  sudo dnf install "$BUILT"
+  rm -f "${BUILT:?}"
+}
+
+cmd_check() {
+  local line latest current
+  line=$(latest_release); latest=${line%%$'\t'*}-$VERSION; current=$(installed)
+  echo "installed: $current"
+  echo "latest:    $latest"
+  if [ "$current" = none ] || newer "$latest" "$current"; then echo "update available"; exit 100; fi
+  echo "up to date"
+}
+
+cmd_update() { # auto (the timer) | wait | nothing
+  MODE=${1:-}
+  need_tools
+  on_exit_cleanup
+  exec 9> "$LOCK"
+  if ! flock -n 9; then
+    [ "$MODE" != auto ] || { log "another update is in progress"; return 0; }
+    die "another update is in progress"
+  fi
+  local current line rc tries=0 version latest rpm built deadline
+  current=$(installed)
+  # Installing the package starts the timer, whose first run can come before dnf is done.
+  if [ "$MODE" = auto ] && [ "$current" = none ]; then log "Termius is not installed (yet)"; return 0; fi
+
+  while :; do
+    rc=0; line=$(latest_release) || rc=$?
+    [ "$rc" -ne 0 ] || break
+    # Only a failed download is worth retrying, not a failed check.
+    if [ "$rc" -ne "$TEMPORARY" ] || [ "$MODE" != auto ] || [ "$tries" -ge "$NET_WAIT_MIN" ]; then exit "$rc"; fi
+    tries=$((tries + 1))
+    sleep 60
+  done
+  version=${line%%$'\t'*}; latest=$version-$VERSION
+  log "installed: $current, latest: $latest"
+  [ "$current" != "$latest" ] || { log "up to date"; return 0; }
+  [ "$current" = none ] || newer "$latest" "$current" || die "the repository offers $latest, older than the installed $current"
+  if [ -z "$MODE" ] && app_running; then die "Termius is running; quit it first, or use: termius-rpm update --wait"; fi
+
+  mkdir -p "$CACHE"
+  rm -rf "${CACHE:?}"/work.* # left by a run that was killed
+  rpm=$CACHE/termius-$latest.rpm
+  if [ -f "$rpm" ]; then
+    log "using the package built earlier"
+  else
+    WORK=$(mktemp -d "$CACHE/work.XXXXXX")
+    built=$(build_release "$line" "")
+    rm -f "${CACHE:?}"/*.rpm
+    mv "$built" "$rpm"
+    rm -rf "${WORK:?}"; WORK=""
+  fi
+
+  if app_running; then
+    log "Termius is open: installing $version once it is closed"
+    notify "Termius $version is ready" "It will be installed when you quit Termius."
+    deadline=$(($(date +%s) + WAIT_FOR_QUIT_HOURS * 3600))
+    while app_running; do
+      [ "$(date +%s)" -lt "$deadline" ] || { log "still open; the next run will try again"; return 0; }
+      sleep 30
+    done
+  fi
+  dnf install -y "$rpm" 9>&-
+  rm -f "${rpm:?}"
+  log "installed Termius $version"
+  [ "$MODE" != auto ] || notify "Termius was updated to $version"
+}
+
+cmd_status() {
+  local line
+  echo "installed:   $(installed)"
+  if line=$(latest_release 2>/dev/null); then echo "latest:      ${line%%$'\t'*}-$VERSION"; else echo "latest:      unknown (try: termius-rpm check)"; fi
+  if ! systemctl is-enabled -q "$UNIT.timer" 2>/dev/null; then echo "auto-update: off"; return; fi
+  echo "auto-update: on"
+  systemctl list-timers --no-pager "$UNIT.timer" | head -n2
+  echo "last run:"
+  journalctl -u "$UNIT.service" -n 15 --no-pager -o cat 2>/dev/null || true
+}
+
+usage() { sed -n '/^#   termius-rpm/,/^set /{/^#/s/^# \{0,1\}//p}' "$SELF"; }
+
+main() {
+  local cmd=${1:-} option
+  [ $# -eq 0 ] || shift
+  option=${1:-}
+  case $cmd in
+    install) cmd_install "$@" ;;
+    build) cmd_build "$@" ;;
+    check) cmd_check ;;
+    status) cmd_status ;;
+    update)
+      case $option in "" | --wait | --auto) ;; *) die "unknown option $option" ;; esac
+      as_root update "$@"
+      cmd_update "${option#--}" ;;
+    auto-update)
+      case $option in
+        on) as_root auto-update on; systemctl enable --now "$UNIT.timer" ;;
+        off) as_root auto-update off; systemctl disable --now "$UNIT.timer" ;;
+        *) die "use: termius-rpm auto-update on|off" ;;
+      esac ;;
+    version | --version) echo "termius-rpm $VERSION" ;;
+    *) echo "termius-rpm $VERSION"; usage; exit 1 ;;
+  esac
+}
+
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0 # sourced by the tests
+main "$@"
+exit # an update replaces this file: read nothing more from it

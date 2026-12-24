@@ -1,0 +1,4 @@
+# Built packages and the downloaded .deb: large, and not ours to distribute
+*.rpm
+*.deb
+dist/
